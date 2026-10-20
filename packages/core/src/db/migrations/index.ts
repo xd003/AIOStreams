@@ -57,6 +57,7 @@ import { usenetLibraryRebuilds } from './0057_usenet_library_rebuilds.js';
 import { dropCommunity } from './0058_drop_community.js';
 import { mediaInfoProbed } from './0059_media_info_probed.js';
 import { authUsers } from './1050_auth_users.js';
+import { authUsersConnectionLimit } from './1051_auth_users_connection_limit.js';
 import type { Migration } from './types.js';
 
 export const MIGRATIONS: readonly Migration[] = [
@@ -119,6 +120,7 @@ export const MIGRATIONS: readonly Migration[] = [
   dropCommunity,
   mediaInfoProbed,
   authUsers,
+  authUsersConnectionLimit,
 ];
 
 export type { Migration } from './types.js';

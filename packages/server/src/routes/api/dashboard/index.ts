@@ -35,6 +35,7 @@ import mediaInfoDashboard from './media-info.js';
 import reportsDashboard from './reports.js';
 import torrentsDashboard from './torrents.js';
 import engineDashboard from './engine.js';
+import authUsersDashboard from './auth-users.js';
 
 const router: Router = Router();
 const logger = createLogger('dashboard');
@@ -68,6 +69,9 @@ router.use('/torrents', torrentsDashboard);
 
 // The engine's library across usenet and torrents.
 router.use('/engine', engineDashboard);
+
+// Credentials managed at runtime, alongside AIOSTREAMS_AUTH.
+router.use('/auth-users', authUsersDashboard);
 
 function csv(v: unknown): string[] | undefined {
   if (typeof v !== 'string' || !v.trim()) return undefined;

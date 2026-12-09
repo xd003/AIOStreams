@@ -37,22 +37,39 @@ export interface MultiConnectionStreamOptions {
   onBytes?: (bytes: number) => void;
   /** External abort signal (e.g. from streamRegistry `onKill` or client close) */
   signal?: AbortSignal;
-  /** Maximum parallel upstream connections (including head chunk). Default 6. */
+  /** Maximum parallel upstream connections (including head chunk). Default 4. */
   maxConnections?: number;
-  /** Size of each parallel range chunk in bytes. Default 8 MiB. */
+  /** Size of each parallel range chunk in bytes. Default 16 MiB. */
   chunkSize?: number;
   /** Maximum in-memory read-ahead buffer in bytes. Default 48 MiB. */
   maxBufferBytes?: number;
-  /** Warmup bytes read from initial stream before considering upgrade. Default 512 KiB. */
+  /** Warmup bytes read from initial stream before considering upgrade. Default 4 MiB. */
   warmupBytes?: number;
-  /** Warmup time (ms) before considering upgrade. Default 400ms. */
+  /** Warmup time (ms) before considering upgrade. Default 3000ms. */
   warmupMs?: number;
+  /** Minimum continuous backpressure-free window (ms) before upgrading. Default 1500ms. */
+  hungerMs?: number;
+  /**
+   * Maximum single-connection throughput (bytes/sec) at which we still consider
+   * upgrading. If Connection #1 is already faster than this, stay single-connection.
+   * Default 15 MiB/s (120 Mbps). Set to 0 to disable the speed ceiling.
+   */
+  maxSingleConnBps?: number;
+  /**
+   * Optional per-host concurrency slot hooks so multiple concurrent streams to
+   * the same upstream host share a global connection budget.
+   */
+  acquireSlot?: () => boolean;
+  releaseSlot?: () => void;
+  /** Called when an upstream range request is rate-limited or rejected (429/503/ECONNREFUSED). */
+  onUpstreamReject?: (reason: string) => void;
   /** Optional debug callback for observability / tests */
   onEvent?: (event: MultiConnectionEvent) => void;
 }
 
 export type MultiConnectionEvent =
   | { type: 'upgrade'; handoffOffset: number; initialBps: number }
+  | { type: 'fallback'; reason: string }
   | { type: 'scale'; concurrency: number; reason: 'up' | 'down' | 'backoff' }
   | {
       type: 'retry';
@@ -60,6 +77,60 @@ export type MultiConnectionEvent =
       attempt: number;
       reason: string;
     };
+
+/**
+ * Per-host circuit breaker and global worker budget for multi-connection
+ * range streaming. Prevents hammering a CDN node that is rate-limiting or
+ * rejecting connections, and caps total parallel range workers per host across
+ * all concurrent streams.
+ */
+export class MultiConnectionHostGuard {
+  private readonly cooldownUntil = new Map<string, number>();
+  private readonly activeWorkers = new Map<string, number>();
+  private readonly defaultCooldownMs: number;
+
+  constructor(defaultCooldownMs = 10 * 60 * 1000) {
+    this.defaultCooldownMs = defaultCooldownMs;
+  }
+
+  isCooledDown(host: string, now = Date.now()): boolean {
+    const until = this.cooldownUntil.get(host);
+    if (until === undefined) return false;
+    if (now >= until) {
+      this.cooldownUntil.delete(host);
+      return false;
+    }
+    return true;
+  }
+
+  tripCooldown(host: string, cooldownMs = this.defaultCooldownMs, now = Date.now()): void {
+    const until = now + cooldownMs;
+    const existing = this.cooldownUntil.get(host) ?? 0;
+    if (until > existing) {
+      this.cooldownUntil.set(host, until);
+    }
+  }
+
+  tryAcquire(host: string, maxHostWorkers: number): boolean {
+    const current = this.activeWorkers.get(host) ?? 0;
+    if (current >= maxHostWorkers) return false;
+    this.activeWorkers.set(host, current + 1);
+    return true;
+  }
+
+  release(host: string): void {
+    const current = this.activeWorkers.get(host) ?? 0;
+    if (current <= 1) {
+      this.activeWorkers.delete(host);
+    } else {
+      this.activeWorkers.set(host, current - 1);
+    }
+  }
+
+  activeCount(host: string): number {
+    return this.activeWorkers.get(host) ?? 0;
+  }
+}
 
 export interface MultiConnectionStreamStats {
   upgraded: boolean;
@@ -244,17 +315,31 @@ export async function streamWithDynamicMultiConnection(
     fetchRange,
     onBytes,
     signal: externalSignal,
+    acquireSlot,
+    releaseSlot,
+    onUpstreamReject,
     onEvent,
   } = options;
 
-  const maxConnections = Math.max(1, Math.min(16, options.maxConnections ?? 6));
-  const chunkSize = Math.max(256 * 1024, options.chunkSize ?? 8 * 1024 * 1024);
+  const maxConnections = Math.max(1, Math.min(16, options.maxConnections ?? 4));
+  const chunkSize = Math.max(
+    256 * 1024,
+    options.chunkSize ?? 16 * 1024 * 1024
+  );
   const maxBufferBytes = Math.max(
     chunkSize * 2,
     options.maxBufferBytes ?? 48 * 1024 * 1024
   );
-  const warmupBytes = Math.max(64 * 1024, options.warmupBytes ?? 512 * 1024);
-  const warmupMs = Math.max(50, options.warmupMs ?? 400);
+  const warmupBytes = Math.max(
+    64 * 1024,
+    options.warmupBytes ?? 4 * 1024 * 1024
+  );
+  const warmupMs = Math.max(40, options.warmupMs ?? 3000);
+  const hungerMs = Math.max(
+    40,
+    options.hungerMs ?? Math.min(1500, warmupMs)
+  );
+  const maxSingleConnBps = options.maxSingleConnBps ?? 15 * 1024 * 1024;
   const minRemainingForUpgrade = chunkSize * 2;
   const maxRetries = 3;
 
@@ -297,6 +382,7 @@ export async function streamWithDynamicMultiConnection(
   let phase2: {
     startEmission: () => Promise<void>;
     abort: () => void;
+    getFatalError: () => Error | null;
   } | null = null;
 
   try {
@@ -306,6 +392,7 @@ export async function streamWithDynamicMultiConnection(
     let bytesFromInitial = 0;
     let lastBackpressureAt = 0;
     let handoffOffset: number | null = null;
+    let upgradeAborted = false;
 
     // -------------------------------------------------------------------------
     // Phase 1: Stream directly from the already-open initial upstream response.
@@ -313,6 +400,21 @@ export async function streamWithDynamicMultiConnection(
     for await (const raw of initialBody) {
       if (masterSignal.aborted || res.destroyed) {
         throw makePrematureCloseError();
+      }
+
+      // If Phase 2 failed during pre-start (e.g. upstream rejected extra
+      // connections), seamlessly cancel the upgrade and keep Connection #1.
+      if (phase2 && handoffOffset !== null) {
+        const preStartErr = phase2.getFatalError();
+        if (preStartErr) {
+          phase2.abort();
+          phase2 = null;
+          handoffOffset = null;
+          upgradeAborted = true;
+          stats.upgraded = false;
+          stats.peakConcurrency = 1;
+          onEvent?.({ type: 'fallback', reason: preStartErr.message });
+        }
       }
 
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
@@ -342,23 +444,42 @@ export async function streamWithDynamicMultiConnection(
         }
       }
 
-      // If we've reached our planned handoff offset, stop Phase 1 cleanly.
+      // If we've reached our planned handoff offset, stop Phase 1 cleanly
+      // (unless Phase 2 already failed during pre-start, in which case keep going).
       if (handoffOffset !== null && cursor >= handoffOffset) {
-        break;
+        const preStartErr = phase2?.getFatalError();
+        if (preStartErr) {
+          phase2?.abort();
+          phase2 = null;
+          handoffOffset = null;
+          upgradeAborted = true;
+          stats.upgraded = false;
+          stats.peakConcurrency = 1;
+          onEvent?.({ type: 'fallback', reason: preStartErr.message });
+        } else {
+          break;
+        }
       }
 
       // Check whether to upgrade to dynamic multi-connection streaming.
-      if (handoffOffset === null && maxConnections > 1) {
+      if (handoffOffset === null && !upgradeAborted && maxConnections > 1) {
         const now = Date.now();
         const elapsedMs = now - phase1Start;
+        // Require BOTH sustained duration AND bytes so short probes/seeks
+        // and initial player buffer bursts stay strictly single-connection.
         const warmedUp =
-          bytesFromInitial >= warmupBytes || elapsedMs >= warmupMs;
-        const clientHungry = canContinue && now - lastBackpressureAt >= 200;
+          elapsedMs >= warmupMs && bytesFromInitial >= warmupBytes;
+        const clientHungry = canContinue && now - lastBackpressureAt >= hungerMs;
         const remainingBytes = rangeEnd - cursor + 1;
 
         if (warmedUp && clientHungry && remainingBytes >= minRemainingForUpgrade) {
           const elapsedSec = Math.max(0.05, elapsedMs / 1000);
           const initialBps = bytesFromInitial / elapsedSec;
+          // If Connection #1 is already sustaining high enough throughput for
+          // a 4K remux, don't tear it down or open extra connections.
+          if (maxSingleConnBps > 0 && initialBps >= maxSingleConnBps) {
+            continue;
+          }
           // Keep Connection #1 feeding the client for ~350ms while parallel
           // chunk connections perform handshake + first bytes, so there is
           // zero playback stall at the handoff boundary.
@@ -386,6 +507,9 @@ export async function streamWithDynamicMultiConnection(
               maxRetries,
               res,
               fetchRange,
+              acquireSlot,
+              releaseSlot,
+              onUpstreamReject,
               onBytes: (n) => {
                 stats.bytesWritten += n;
                 onBytes?.(n);
@@ -455,6 +579,9 @@ interface Phase2Options {
   maxRetries: number;
   res: Response;
   fetchRange: MultiConnectionStreamOptions['fetchRange'];
+  acquireSlot?: () => boolean;
+  releaseSlot?: () => void;
+  onUpstreamReject?: (reason: string) => void;
   onBytes: (bytes: number) => void;
   onChunkComplete: () => void;
   onConcurrencyChange: (concurrency: number) => void;
@@ -472,6 +599,9 @@ function createPhase2Runner(opts: Phase2Options) {
     maxRetries,
     res,
     fetchRange,
+    acquireSlot,
+    releaseSlot,
+    onUpstreamReject,
     onBytes,
     onChunkComplete,
     onConcurrencyChange,
@@ -554,17 +684,16 @@ function createPhase2Runner(opts: Phase2Options) {
     const now = Date.now();
     const ahead = bufferedAheadBytes();
 
-    // Scale UP when client is not backpressured and either head chunk is
-    // starved or lookahead buffer is thin (< 1 chunk ahead).
+    // Scale UP gently only when the client is not backpressured AND the head
+    // chunk is actually starved (never blindly burst to maxConnections on startup).
     if (
       targetConcurrency < effectiveMaxConnections &&
       !waitingForDrain &&
       nextScheduleIndex < totalChunks &&
-      now - lastScaleUpAt >= 350
+      now - lastScaleUpAt >= 2000
     ) {
-      const headStarved = starvedSince !== null && now - starvedSince >= 80;
-      const thinLookahead = ahead < chunkSize;
-      if (headStarved || thinLookahead) {
+      const headStarved = starvedSince !== null && now - starvedSince >= 300;
+      if (headStarved) {
         targetConcurrency = Math.min(
           effectiveMaxConnections,
           targetConcurrency + 1
@@ -661,7 +790,7 @@ function createPhase2Runner(opts: Phase2Options) {
     }
   };
 
-  const fetchChunk = async (entry: ChunkEntry) => {
+  const fetchChunk = async (entry: ChunkEntry, heldSlot: boolean) => {
     inFlight++;
     try {
       while (!finished && !masterSignal.aborted) {
@@ -684,6 +813,7 @@ function createPhase2Runner(opts: Phase2Options) {
 
           if (resp.statusCode === 429 || resp.statusCode === 503) {
             body.destroy();
+            onUpstreamReject?.(`Upstream HTTP ${resp.statusCode}`);
             // Back off concurrency so rate-limiting hosters aren't hammered.
             if (effectiveMaxConnections > 1) {
               effectiveMaxConnections = Math.max(1, targetConcurrency - 1);
@@ -748,8 +878,18 @@ function createPhase2Runner(opts: Phase2Options) {
           if (body && !body.destroyed) body.destroy();
           if (finished || masterSignal.aborted) return;
 
-          entry.retries++;
+          const errCode = (err as NodeJS.ErrnoException)?.code;
           const msg = err instanceof Error ? err.message : String(err);
+          // Connection refused means the upstream host/firewall is actively
+          // rejecting connections — trip host cooldown and fail fast instead
+          // of retrying and cementing an IP ban.
+          if (errCode === 'ECONNREFUSED' || msg.includes('ECONNREFUSED')) {
+            onUpstreamReject?.(msg);
+            fail(err instanceof Error ? err : new Error(msg));
+            return;
+          }
+
+          entry.retries++;
           if (entry.retries > maxRetries) {
             fail(err instanceof Error ? err : new Error(msg));
             return;
@@ -769,6 +909,9 @@ function createPhase2Runner(opts: Phase2Options) {
       }
     } finally {
       inFlight--;
+      if (heldSlot) {
+        releaseSlot?.();
+      }
       if (!finished && !masterSignal.aborted) {
         if (entry.index === nextEmitIndex && emitting) {
           pumpEmit();
@@ -785,6 +928,15 @@ function createPhase2Runner(opts: Phase2Options) {
       nextScheduleIndex < totalChunks &&
       nextScheduleIndex - nextEmitIndex < maxActiveChunks
     ) {
+      let heldSlot = false;
+      if (acquireSlot) {
+        heldSlot = acquireSlot();
+        // Respect the global per-host worker cap, but always allow at least 1
+        // in-flight worker for an active Phase 2 stream so it cannot deadlock.
+        if (!heldSlot && inFlight > 0) {
+          break;
+        }
+      }
       const idx = nextScheduleIndex++;
       const start = baseOffset + idx * chunkSize;
       const end = Math.min(start + chunkSize - 1, rangeEnd);
@@ -801,7 +953,7 @@ function createPhase2Runner(opts: Phase2Options) {
         abortController: null,
       };
       chunks.set(idx, entry);
-      void fetchChunk(entry);
+      void fetchChunk(entry, heldSlot);
     }
   };
 
@@ -824,5 +976,6 @@ function createPhase2Runner(opts: Phase2Options) {
     abort: () => {
       cleanup();
     },
+    getFatalError: () => fatalError,
   };
 }

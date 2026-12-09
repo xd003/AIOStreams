@@ -36,12 +36,14 @@ import { requireAdmin } from '../../middlewares/auth.js';
 import { corsMiddleware } from '../../middlewares/cors.js';
 import { StaticFiles } from '../../utils/static-errors.js';
 import {
+  MultiConnectionHostGuard,
   parseByteRange,
   streamWithDynamicMultiConnection,
 } from '../../utils/multi-connection-stream.js';
 
 const logger = createLogger('server');
 const router: Router = Router();
+const multiConnHostGuard = new MultiConnectionHostGuard();
 
 function sanitiseHeaderValue(value: string): string {
   return value.replace(/[^\t\x20-\x7e]/g, '');
@@ -584,7 +586,21 @@ router.all(
             ? byteRange.end - byteRange.start + 1
             : 0;
 
-          if (byteRange && remainingBytes >= streamCfg.chunkSize * 2) {
+          const resolvedHost = (() => {
+            try {
+              return new URL(currentUrl).hostname.toLowerCase();
+            } catch {
+              return '';
+            }
+          })();
+          const hostAllowedForMultiConn =
+            !resolvedHost || !multiConnHostGuard.isCooledDown(resolvedHost);
+
+          if (
+            byteRange &&
+            remainingBytes >= streamCfg.chunkSize * 2 &&
+            hostAllowedForMultiConn
+          ) {
             const resolvedUrl = currentUrl;
             const grabContext = data.type === 'nzb' ? 'nzb_grabs' : undefined;
             const rangeBaseHeaders = { ...clientHeaders };
@@ -636,6 +652,7 @@ router.all(
               }
             };
 
+            const maxHostWorkers = Math.max(streamCfg.maxConnections, 6);
             const handle = session?.ok ? session.handle : undefined;
             const stats = await streamWithDynamicMultiConnection({
               initialBody: upstreamResponse.body,
@@ -647,6 +664,22 @@ router.all(
               maxConnections: streamCfg.maxConnections,
               chunkSize: streamCfg.chunkSize,
               maxBufferBytes: streamCfg.maxBufferBytes,
+              acquireSlot: resolvedHost
+                ? () =>
+                    multiConnHostGuard.tryAcquire(resolvedHost, maxHostWorkers)
+                : undefined,
+              releaseSlot: resolvedHost
+                ? () => multiConnHostGuard.release(resolvedHost)
+                : undefined,
+              onUpstreamReject: resolvedHost
+                ? (reason) => {
+                    multiConnHostGuard.tripCooldown(resolvedHost);
+                    logger.warn(
+                      `[${requestId}] Cooling down multi-connection streaming for host ${resolvedHost}`,
+                      { reason }
+                    );
+                  }
+                : undefined,
               onEvent: (event) => {
                 logger.debug(
                   `[${requestId}] Multi-connection proxy event`,
@@ -729,12 +762,19 @@ router.all(
               'Proxy request failed'
             )
           );
+        } else if (!res.destroyed) {
+          // Headers/partial body were already flushed; destroy the response so
+          // the reverse proxy and player don't hang indefinitely waiting for EOF.
+          res.destroy();
         }
       } else {
         logger.debug(`[${requestId}] Client disconnected`, {
           errorCode,
           durationMs: totalDuration,
         });
+        if (res.headersSent && !res.destroyed && !res.writableEnded) {
+          res.destroy();
+        }
       }
     } finally {
       // Ends this request only; the session idles out on its own.

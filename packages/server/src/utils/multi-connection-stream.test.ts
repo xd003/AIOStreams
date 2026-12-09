@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { PassThrough, Readable } from 'stream';
 import { type Response } from 'express';
 import {
+  MultiConnectionHostGuard,
   parseByteRange,
   streamWithDynamicMultiConnection,
   type MultiConnectionEvent,
@@ -330,5 +331,124 @@ describe('streamWithDynamicMultiConnection', () => {
 
     expect(initialBody.destroyed).toBe(true);
     expect(abortedUpstreams).toBeGreaterThanOrEqual(1);
+  });
+
+  it('stays single-connection when Connection #1 already exceeds maxSingleConnBps', async () => {
+    const totalSize = 2 * 1024 * 1024;
+    const source = makePatternBuffer(totalSize);
+    const res = makeMockRes(1024 * 1024);
+    const outputPromise = collect(res);
+
+    let fetchRangeCalls = 0;
+    // 64 KiB every 4ms = ~16 MiB/s (> 10 MiB/s ceiling)
+    const initialBody = makeThrottledStream(source, 64 * 1024, 4);
+
+    const stats = await streamWithDynamicMultiConnection({
+      initialBody,
+      range: { start: 0, end: totalSize - 1, total: totalSize },
+      res,
+      chunkSize: 512 * 1024,
+      maxConnections: 4,
+      warmupBytes: 128 * 1024,
+      warmupMs: 40,
+      maxSingleConnBps: 10 * 1024 * 1024,
+      fetchRange: async () => {
+        fetchRangeCalls++;
+        throw new Error('should not upgrade when single connection is fast');
+      },
+    });
+
+    const received = await outputPromise;
+    expect(received.length).toBe(totalSize);
+    expect(Buffer.compare(received, source)).toBe(0);
+    expect(stats.upgraded).toBe(false);
+    expect(fetchRangeCalls).toBe(0);
+  });
+
+  it('stays single-connection on short bursts that finish before warmupMs', async () => {
+    const totalSize = 2 * 1024 * 1024;
+    const source = makePatternBuffer(totalSize);
+    const res = makeMockRes(1024 * 1024);
+    const outputPromise = collect(res);
+
+    let fetchRangeCalls = 0;
+    const initialBody = makeThrottledStream(source, 64 * 1024, 0);
+
+    const stats = await streamWithDynamicMultiConnection({
+      initialBody,
+      range: { start: 0, end: totalSize - 1, total: totalSize },
+      res,
+      chunkSize: 512 * 1024,
+      maxConnections: 4,
+      warmupBytes: 128 * 1024,
+      warmupMs: 500,
+      maxSingleConnBps: 0,
+      fetchRange: async () => {
+        fetchRangeCalls++;
+        throw new Error('should not upgrade before warmupMs');
+      },
+    });
+
+    const received = await outputPromise;
+    expect(received.length).toBe(totalSize);
+    expect(Buffer.compare(received, source)).toBe(0);
+    expect(stats.upgraded).toBe(false);
+    expect(fetchRangeCalls).toBe(0);
+  });
+
+  it('falls back seamlessly to Connection #1 when Phase 2 gets ECONNREFUSED during pre-start', async () => {
+    const totalSize = 2 * 1024 * 1024;
+    const source = makePatternBuffer(totalSize);
+    const res = makeMockRes(1024 * 1024);
+    const outputPromise = collect(res);
+
+    const events: MultiConnectionEvent[] = [];
+    const rejections: string[] = [];
+    const initialBody = makeThrottledStream(source, 64 * 1024, 8);
+
+    const stats = await streamWithDynamicMultiConnection({
+      initialBody,
+      range: { start: 0, end: totalSize - 1, total: totalSize },
+      res,
+      chunkSize: 512 * 1024,
+      maxConnections: 4,
+      warmupBytes: 128 * 1024,
+      warmupMs: 40,
+      onEvent: (e) => events.push(e),
+      onUpstreamReject: (r) => rejections.push(r),
+      fetchRange: async () => {
+        const err = new Error('connect ECONNREFUSED 172.105.41.86:443') as NodeJS.ErrnoException;
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+    });
+
+    const received = await outputPromise;
+    expect(received.length).toBe(totalSize);
+    expect(Buffer.compare(received, source)).toBe(0);
+    expect(stats.upgraded).toBe(false);
+    expect(events.some((e) => e.type === 'fallback')).toBe(true);
+    expect(rejections.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('MultiConnectionHostGuard', () => {
+  it('enforces per-host cooldown and expires after cooldown window', () => {
+    const guard = new MultiConnectionHostGuard(5000);
+    expect(guard.isCooledDown('cdn.example.com', 1000)).toBe(false);
+    guard.tripCooldown('cdn.example.com', 5000, 1000);
+    expect(guard.isCooledDown('cdn.example.com', 3000)).toBe(true);
+    expect(guard.isCooledDown('cdn.example.com', 6000)).toBe(false);
+  });
+
+  it('caps concurrent workers per host and releases cleanly', () => {
+    const guard = new MultiConnectionHostGuard();
+    expect(guard.tryAcquire('cdn.example.com', 2)).toBe(true);
+    expect(guard.tryAcquire('cdn.example.com', 2)).toBe(true);
+    expect(guard.tryAcquire('cdn.example.com', 2)).toBe(false);
+    expect(guard.activeCount('cdn.example.com')).toBe(2);
+    guard.release('cdn.example.com');
+    expect(guard.activeCount('cdn.example.com')).toBe(1);
+    expect(guard.tryAcquire('cdn.example.com', 2)).toBe(true);
   });
 });

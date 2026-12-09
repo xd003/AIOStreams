@@ -263,7 +263,7 @@ export const proxySchema = {
     },
     maxConnections: {
       schema: positiveInt.pipe(z.number().int().min(1).max(16)),
-      default: 6,
+      default: 4,
       label: 'Max parallel upstream connections',
       description:
         'Upper bound on concurrent upstream byte-range connections per proxied stream (1–16).',
@@ -273,10 +273,10 @@ export const proxySchema = {
     },
     chunkSize: {
       schema: byteSize,
-      default: 8 * 1024 * 1024,
+      default: 16 * 1024 * 1024,
       label: 'Multi-connection chunk size',
       description:
-        'Byte size of each parallel upstream range request (default 8 MiB).',
+        'Byte size of each parallel upstream range request (default 16 MiB).',
       env: 'PROXY_MULTI_CONNECTION_CHUNK_SIZE',
       requiresRestart: false,
       secret: false,

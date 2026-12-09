@@ -3,7 +3,7 @@ name: Build and push to Forgejo Packages
 on:
   push:
     branches:
-      - managed-auth
+      - custom
   workflow_dispatch:
     inputs:
       tag:

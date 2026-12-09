@@ -250,4 +250,46 @@ export const proxySchema = {
       secret: false,
     },
   },
+  stream: {
+    multiConnectionEnabled: {
+      schema: z.boolean(),
+      default: true,
+      label: 'Dynamic multi-connection streaming',
+      description:
+        'Dynamically open parallel byte-range connections to upstream media hosts when a single connection cannot keep up with client demand (e.g. high-bitrate 4K remuxes).',
+      env: 'PROXY_MULTI_CONNECTION_ENABLED',
+      requiresRestart: false,
+      secret: false,
+    },
+    maxConnections: {
+      schema: positiveInt.pipe(z.number().int().min(1).max(16)),
+      default: 6,
+      label: 'Max parallel upstream connections',
+      description:
+        'Upper bound on concurrent upstream byte-range connections per proxied stream (1–16).',
+      env: 'PROXY_MULTI_CONNECTION_MAX',
+      requiresRestart: false,
+      secret: false,
+    },
+    chunkSize: {
+      schema: byteSize,
+      default: 8 * 1024 * 1024,
+      label: 'Multi-connection chunk size',
+      description:
+        'Byte size of each parallel upstream range request (default 8 MiB).',
+      env: 'PROXY_MULTI_CONNECTION_CHUNK_SIZE',
+      requiresRestart: false,
+      secret: false,
+    },
+    maxBufferBytes: {
+      schema: byteSize,
+      default: 48 * 1024 * 1024,
+      label: 'Multi-connection read-ahead buffer',
+      description:
+        'Maximum in-memory read-ahead buffer per proxied stream (default 48 MiB).',
+      env: 'PROXY_MULTI_CONNECTION_MAX_BUFFER_BYTES',
+      requiresRestart: false,
+      secret: false,
+    },
+  },
 } as const satisfies RuntimeConfigSection;

@@ -35,6 +35,10 @@ import { Transform } from 'stream';
 import { requireAdmin } from '../../middlewares/auth.js';
 import { corsMiddleware } from '../../middlewares/cors.js';
 import { StaticFiles } from '../../utils/static-errors.js';
+import {
+  parseByteRange,
+  streamWithDynamicMultiConnection,
+} from '../../utils/multi-connection-stream.js';
 
 const logger = createLogger('server');
 const router: Router = Router();
@@ -344,6 +348,7 @@ router.all(
     let data: z.infer<typeof ProxyDataSchema> | undefined;
     let clientIp: string | undefined;
     let session: ReturnType<typeof streamRegistry.open> | undefined;
+    const streamAbort = new AbortController();
 
     try {
       const {
@@ -403,6 +408,7 @@ router.all(
         }
         // A full-buffered player never notices a clean FIN.
         session.handle.onKill(() => {
+          streamAbort.abort();
           upstreamResponse?.body?.destroy();
           if (!req.socket.destroyed) req.socket.resetAndDestroy();
         });
@@ -563,17 +569,112 @@ router.all(
               resDestroyed: res.destroyed,
             }
           );
-        } else if (session?.ok) {
-          const handle = session.handle;
-          const counter = new Transform({
-            transform(chunk, _enc, cb) {
-              handle.addBytes(chunk.length);
-              cb(null, chunk);
-            },
-          });
-          await pipeline(upstreamResponse.body, counter, res);
         } else {
-          await pipeline(upstreamResponse.body, res);
+          const streamCfg = appConfig.proxy.stream;
+          const byteRange =
+            isGetRequest &&
+            streamCfg.multiConnectionEnabled &&
+            streamCfg.maxConnections > 1
+              ? parseByteRange(
+                  upstreamResponse.statusCode,
+                  upstreamResponse.headers
+                )
+              : null;
+          const remainingBytes = byteRange
+            ? byteRange.end - byteRange.start + 1
+            : 0;
+
+          if (byteRange && remainingBytes >= streamCfg.chunkSize * 2) {
+            const resolvedUrl = currentUrl;
+            const grabContext = data.type === 'nzb' ? 'nzb_grabs' : undefined;
+            const rangeBaseHeaders = { ...clientHeaders };
+            delete rangeBaseHeaders['range'];
+            delete rangeBaseHeaders['if-range'];
+            delete rangeBaseHeaders['if-none-match'];
+            delete rangeBaseHeaders['if-modified-since'];
+
+            const fetchRange = async (
+              start: number,
+              end: number,
+              signal: AbortSignal
+            ) => {
+              let target = resolvedUrl;
+              let hops = 0;
+              while (true) {
+                const urlObj = rewriteRequestUrl(new URL(target));
+                const { dispatcher } = resolveDispatcher(urlObj, grabContext);
+                const headers = buildOutboundHeaders(
+                  rangeBaseHeaders,
+                  data!.requestHeaders,
+                  urlObj,
+                  grabContext
+                );
+                headers['range'] = `bytes=${start}-${end}`;
+                target = urlObj.toString();
+
+                const resp = await request(target, {
+                  method: 'GET',
+                  headers,
+                  dispatcher,
+                  signal,
+                  bodyTimeout: 30_000,
+                  headersTimeout: 30_000,
+                });
+
+                const hop = getRedirectHop(
+                  resp.statusCode,
+                  resp.headers['location'],
+                  target,
+                  'GET'
+                );
+                if (!hop || hops >= MAX_REDIRECTS) {
+                  return resp;
+                }
+                hops++;
+                await resp.body.dump().catch(() => {});
+                target = hop.location;
+              }
+            };
+
+            const handle = session?.ok ? session.handle : undefined;
+            const stats = await streamWithDynamicMultiConnection({
+              initialBody: upstreamResponse.body,
+              range: byteRange,
+              res,
+              fetchRange,
+              onBytes: handle ? (n) => handle.addBytes(n) : undefined,
+              signal: streamAbort.signal,
+              maxConnections: streamCfg.maxConnections,
+              chunkSize: streamCfg.chunkSize,
+              maxBufferBytes: streamCfg.maxBufferBytes,
+              onEvent: (event) => {
+                logger.debug(
+                  `[${requestId}] Multi-connection proxy event`,
+                  event
+                );
+              },
+            });
+
+            if (stats.upgraded) {
+              logger.debug(`[${requestId}] Multi-connection stream finished`, {
+                username: auth.username,
+                peakConcurrency: stats.peakConcurrency,
+                chunksFetched: stats.chunksFetched,
+                bytesWritten: stats.bytesWritten,
+              });
+            }
+          } else if (session?.ok) {
+            const handle = session.handle;
+            const counter = new Transform({
+              transform(chunk, _enc, cb) {
+                handle.addBytes(chunk.length);
+                cb(null, chunk);
+              },
+            });
+            await pipeline(upstreamResponse.body, counter, res);
+          } else {
+            await pipeline(upstreamResponse.body, res);
+          }
         }
       }
 

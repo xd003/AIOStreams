@@ -45,6 +45,15 @@ const logger = createLogger('server');
 const router: Router = Router();
 const multiConnHostGuard = new MultiConnectionHostGuard();
 
+/**
+ * Bound how long a proxied GET stream may go without writing any bytes to the
+ * client. A player that pauses or vanishes behind a reverse proxy (e.g.
+ * Traefik holding an abandoned HTTP/2 or HTTP/3 stream) would otherwise keep
+ * its response open and hold its concurrent-stream slot until STUCK_READ_MS.
+ */
+const PROXY_WRITE_STALL_MS = 2 * 60_000;
+const UPSTREAM_HEADERS_TIMEOUT_MS = 30_000;
+
 function sanitiseHeaderValue(value: string): string {
   return value.replace(/[^\t\x20-\x7e]/g, '');
 }
@@ -351,6 +360,40 @@ router.all(
     let clientIp: string | undefined;
     let session: ReturnType<typeof streamRegistry.open> | undefined;
     const streamAbort = new AbortController();
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let stalled = false;
+
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        streamAbort.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    const clearStallTimer = () => {
+      if (stallTimer !== undefined) {
+        clearTimeout(stallTimer);
+        stallTimer = undefined;
+      }
+    };
+    const armStallTimer = () => {
+      clearStallTimer();
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        logger.debug(`[${requestId}] Proxy stream stalled; closing`, {
+          username: auth?.username,
+          stallMs: PROXY_WRITE_STALL_MS,
+        });
+        streamAbort.abort();
+        if (upstreamResponse && !upstreamResponse.body.destroyed) {
+          upstreamResponse.body.destroy();
+        }
+        if (!res.destroyed) {
+          res.destroy();
+        }
+      }, PROXY_WRITE_STALL_MS);
+      stallTimer.unref?.();
+    };
 
     try {
       const {
@@ -473,8 +516,9 @@ router.all(
           headers: headers,
           dispatcher: dispatcher,
           body: isBodyRequest && !bodyDropped ? req : undefined,
+          signal: streamAbort.signal,
           bodyTimeout: 0,
-          headersTimeout: 0,
+          headersTimeout: UPSTREAM_HEADERS_TIMEOUT_MS,
         });
 
         const hop = getRedirectHop(
@@ -654,12 +698,16 @@ router.all(
 
             const maxHostWorkers = Math.max(streamCfg.maxConnections, 6);
             const handle = session?.ok ? session.handle : undefined;
+            if (isGetRequest) armStallTimer();
             const stats = await streamWithDynamicMultiConnection({
               initialBody: upstreamResponse.body,
               range: byteRange,
               res,
               fetchRange,
-              onBytes: handle ? (n) => handle.addBytes(n) : undefined,
+              onBytes: (n) => {
+                if (isGetRequest) armStallTimer();
+                handle?.addBytes(n);
+              },
               signal: streamAbort.signal,
               maxConnections: streamCfg.maxConnections,
               chunkSize: streamCfg.chunkSize,
@@ -698,15 +746,21 @@ router.all(
             }
           } else if (session?.ok) {
             const handle = session.handle;
+            armStallTimer();
             const counter = new Transform({
               transform(chunk, _enc, cb) {
+                armStallTimer();
                 handle.addBytes(chunk.length);
                 cb(null, chunk);
               },
             });
-            await pipeline(upstreamResponse.body, counter, res);
+            await pipeline(upstreamResponse.body, counter, res, {
+              signal: streamAbort.signal,
+            });
           } else {
-            await pipeline(upstreamResponse.body, res);
+            await pipeline(upstreamResponse.body, res, {
+              signal: streamAbort.signal,
+            });
           }
         }
       }
@@ -738,6 +792,9 @@ router.all(
 
       const errorCode = (error as NodeJS.ErrnoException)?.code;
       const isClientDisconnect =
+        stalled ||
+        streamAbort.signal.aborted ||
+        errorCode === 'ABORT_ERR' ||
         errorCode === 'ERR_STREAM_PREMATURE_CLOSE' ||
         errorCode === 'ERR_STREAM_UNABLE_TO_PIPE' ||
         errorCode === 'ECONNRESET' ||
@@ -777,6 +834,8 @@ router.all(
         }
       }
     } finally {
+      clearStallTimer();
+      res.off('close', onClientClose);
       // Ends this request only; the session idles out on its own.
       if (session?.ok) session.handle.close();
     }

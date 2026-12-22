@@ -28,13 +28,6 @@ import type {
 
 const logger = createLogger('streams');
 
-/**
- * Window in which a new read rejoins the previous session without an admission
- * check. Longer than any seek, far shorter than a real pause, so it cannot be
- * used to dodge a limit.
- */
-const REJOIN_GRACE_MS = 10_000;
-
 /** Time constant for the per-session rate EMA. */
 const RATE_TAU_MS = 3_000;
 
@@ -144,8 +137,11 @@ export class StreamRegistry {
   readonly instanceId = instanceId();
 
   /**
-   * Start (or join) a session. Admission runs only on create, or on resume
-   * after {@link REJOIN_GRACE_MS}, so seeking is never refused.
+   * Start (or join) a session. Admission runs on create and whenever an idle
+   * session (no reads in flight) re-acquires a slot, so a paused or chunked
+   * player cannot bypass the concurrent-stream limit after another device takes
+   * its slot. Overlapping reads on a session that already holds a slot (seeks)
+   * skip admission.
    *
    * Check and insert must stay synchronous: an `await` between them would let
    * two concurrent opens pass the same limit.
@@ -155,10 +151,7 @@ export class StreamRegistry {
     const existing = this.byKey.get(key);
 
     if (existing) {
-      const resuming =
-        existing.reads.size === 0 &&
-        now - existing.lastSeenAt > REJOIN_GRACE_MS;
-      if (resuming) {
+      if (existing.reads.size === 0) {
         const verdict = this.admit(input, now);
         if (!verdict.ok) {
           this.finalise(
